@@ -5,7 +5,7 @@ A real-time chat application built with Rust, featuring a native GUI client and 
 ## Features
 
 - **Login screen** with username validation (minimum 2 characters)
-- **Room-based chat** with channel and direct message support
+- **Server-managed rooms** with create, join, and leave support (default "General" room)
 - **Online user list** with typing indicators
 - **Real-time messaging** via WebSocket protocol
 - **Offline message queuing** — messages sent while disconnected are delivered on reconnection
