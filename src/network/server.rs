@@ -59,6 +59,7 @@ struct ServerRoom {
 type Clients = Arc<RwLock<HashMap<usize, ClientInfo>>>;
 type Rooms = Arc<RwLock<HashMap<Uuid, ServerRoom>>>;
 type BroadcastTx = broadcast::Sender<String>;
+type DmConversations = Arc<RwLock<HashMap<(Uuid, Uuid), Uuid>>>;
 
 /// Token-bucket rate limiter.
 ///
@@ -120,6 +121,7 @@ pub async fn start_server_with_storage(
     let (broadcast_tx, _) = broadcast::channel::<String>(1024);
     let broadcast_tx = Arc::new(broadcast_tx);
     let next_id = Arc::new(AtomicU64::new(1));
+    let dm_conversations: DmConversations = Arc::new(RwLock::new(HashMap::new()));
     let conn_limiters: Arc<RwLock<HashMap<std::net::SocketAddr, TokenBucket>>> =
         Arc::new(RwLock::new(HashMap::new()));
 
@@ -205,6 +207,7 @@ pub async fn start_server_with_storage(
         let rooms_cleanup = rooms.clone();
         let bt_cleanup = broadcast_tx.clone();
         let storage_clone = storage.clone();
+        let dm_conversations_clone = dm_conversations.clone();
 
         tokio::spawn(async move {
             let username = match handle_client(
@@ -214,6 +217,7 @@ pub async fn start_server_with_storage(
                 rooms_clone.clone(),
                 broadcast_clone.clone(),
                 storage_clone,
+                dm_conversations_clone.clone(),
             )
             .await
             {
@@ -253,6 +257,7 @@ async fn handle_client(
     rooms: Rooms,
     broadcast_tx: Arc<BroadcastTx>,
     storage: Arc<dyn Storage>,
+    dm_conversations: DmConversations,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let ws_stream = accept_async(stream).await?;
     let (mut write, mut read) = ws_stream.split();
@@ -553,6 +558,73 @@ async fn handle_client(
                                     };
                                     if let Ok(text) = serde_json::to_string(&typing_msg) {
                                         let _ = broadcast_tx.send(text);
+                                    }
+                                }
+                                ClientMessage::EditMessage { id, new_content } => {
+                                    let edited = ServerMessage::MessageEdited {
+                                        id,
+                                        new_content,
+                                        edited_at: Utc::now(),
+                                        room_id: None,
+                                    };
+                                    if let Ok(text) = serde_json::to_string(&edited) {
+                                        let _ = broadcast_tx.send(text);
+                                    }
+                                }
+                                ClientMessage::DeleteMessage { id } => {
+                                    let deleted = ServerMessage::MessageDeleted {
+                                        id,
+                                        room_id: None,
+                                    };
+                                    if let Ok(text) = serde_json::to_string(&deleted) {
+                                        let _ = broadcast_tx.send(text);
+                                    }
+                                }
+                                ClientMessage::DirectMessage { recipient, content, client_seq: _ } => {
+                                    let server_seq = SERVER_SEQ.fetch_add(1, Ordering::SeqCst);
+                                    let msg_id = Uuid::new_v4();
+
+                                    // Find recipient's user_id and username
+                                    let recipient_info = {
+                                        let map = clients.read().await;
+                                        map.values()
+                                            .find(|c| c.username == recipient)
+                                            .map(|c| (c.user_id, c.username.clone()))
+                                    };
+
+                                    match recipient_info {
+                                        Some((recipient_id, _)) => {
+                                            let conversation_id = {
+                                                let mut convs = dm_conversations.write().await;
+                                                let key = if info.user_id < recipient_id {
+                                                    (info.user_id, recipient_id)
+                                                } else {
+                                                    (recipient_id, info.user_id)
+                                                };
+                                                *convs.entry(key).or_insert_with(|| Uuid::new_v4())
+                                            };
+
+                                            let dm_msg = ServerMessage::DirectMessage {
+                                                id: msg_id,
+                                                sender: info.username.clone(),
+                                                content: content.clone(),
+                                                timestamp: Utc::now(),
+                                                server_seq,
+                                                conversation_id,
+                                            };
+                                            if let Ok(text) = serde_json::to_string(&dm_msg) {
+                                                let _ = broadcast_tx.send(text);
+                                            }
+                                        }
+                                        None => {
+                                            let err = ServerMessage::Error {
+                                                code: "user_not_found".into(),
+                                                message: format!("User '{}' is not online", recipient),
+                                            };
+                                            if let Ok(text) = serde_json::to_string(&err) {
+                                                let _ = write.send(Message::Text(text.into())).await;
+                                            }
+                                        }
                                     }
                                 }
                                 ClientMessage::Leave => {

@@ -4,11 +4,11 @@ use std::collections::HashMap;
 
 use iced::{
     widget::{button, column, container, row, text, Space},
-    Color, Element, Length,
+    Alignment, Color, Element, Length,
 };
 use uuid::Uuid;
 
-use crate::models::{Room, User};
+use crate::models::{Room, RoomType, User};
 use crate::AppMessage;
 
 /// Renders the chat sidebar with connection status, room list, online users, and logout.
@@ -47,10 +47,13 @@ pub fn view<'a>(
     );
     items.push(Space::with_height(8).into());
 
-    items.push(text("Rooms").size(16).into());
+    items.push(text("Channels").size(16).into());
     items.push(Space::with_height(4).into());
 
     for room in rooms {
+        if room.room_type == RoomType::DirectMessage {
+            continue;
+        }
         let is_active = active_room_id == Some(room.id);
         let prefix = if is_active { "▸" } else { " " };
         let unread_str = if room.unread > 0 {
@@ -72,6 +75,39 @@ pub fn view<'a>(
         items.push(btn.into());
     }
 
+    let dm_rooms: Vec<&Room> = rooms.iter().filter(|r| r.room_type == RoomType::DirectMessage).collect();
+    if !dm_rooms.is_empty() {
+        items.push(Space::with_height(8).into());
+        items.push(text("Direct Messages").size(16).into());
+        items.push(Space::with_height(4).into());
+
+        for room in dm_rooms {
+            let is_active = active_room_id == Some(room.id);
+            let prefix = if is_active { "▸" } else { " " };
+            let unread_str = if room.unread > 0 {
+                format!(" ({})", room.unread)
+            } else {
+                String::new()
+            };
+            let other = room.participants.iter()
+                .find(|p| p.id != current_user.id)
+                .map(|p| p.username.as_str())
+                .unwrap_or("Unknown");
+            let label = format!("{} @{}{}", prefix, other, unread_str);
+
+            let btn = button(text(label).size(13))
+                .on_press(AppMessage::SelectRoom(room.id))
+                .width(Length::Fill)
+                .style(if is_active {
+                    iced::theme::Button::Primary
+                } else {
+                    iced::theme::Button::Secondary
+                });
+
+            items.push(btn.into());
+        }
+    }
+
     items.push(Space::with_height(16).into());
 
     items.push(text("Online").size(16).into());
@@ -85,16 +121,23 @@ pub fn view<'a>(
         let typing_indicator = if is_typing { " ✎" } else { "" };
         let label = format!("  {}{}", username, typing_indicator);
 
-        items.push(
+        let user_row = row![
             text(label)
                 .size(13)
                 .style(if is_typing {
                     Color::from_rgb(0.4, 0.6, 0.9)
                 } else {
                     Color::from_rgb(0.8, 0.8, 0.8)
-                })
-                .into(),
-        );
+                }),
+            button(text("DM").size(11))
+                .on_press(AppMessage::OpenDirectMessage { recipient: username.clone() })
+                .style(iced::theme::Button::Secondary)
+                .padding(2),
+        ]
+        .spacing(8)
+        .align_items(Alignment::Center);
+
+        items.push(user_row.into());
     }
 
     items.push(Space::with_height(Length::Fill).into());

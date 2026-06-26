@@ -35,9 +35,12 @@ pub enum NetworkEvent {
     HistoryReplayed { count: usize },
     RoomCreated { room_id: Uuid, name: String, created_by: String },
     RoomList { rooms: Vec<RoomInfo> },
+    MessageEdited { id: Uuid, new_content: String, edited_at: chrono::DateTime<chrono::Utc>, room_id: Option<Uuid> },
+    MessageDeleted { id: Uuid, room_id: Option<Uuid> },
     RoomJoined { room_id: Uuid, participants: Vec<String> },
     UserJoinedRoom { room_id: Uuid, username: String },
     UserLeftRoom { room_id: Uuid, username: String },
+    DirectMessageReceived { id: Uuid, sender: String, content: String, server_seq: u64, conversation_id: Uuid },
 }
 
 /// A message stored locally while offline.
@@ -73,6 +76,7 @@ pub fn spawn_connection(
 #[derive(Debug, Clone)]
 pub enum ClientCommand {
     SendMessage { content: String, room_id: Option<Uuid> },
+    SendDirectMessage { recipient: String, content: String },
     Disconnect,
     Ping,
     Typing,
@@ -261,6 +265,18 @@ async fn try_connect(
                             let _ = write.send(Message::Text(text.into())).await;
                         }
                     }
+                    Some(ClientCommand::SendDirectMessage { recipient, content }) => {
+                        let msg = ClientMessage::DirectMessage {
+                            recipient,
+                            content,
+                            client_seq: *client_seq,
+                        };
+                        if let Ok(text) = serde_json::to_string(&msg) {
+                            if let Err(e) = write.send(Message::Text(text.into())).await {
+                                warn!("Failed to send DM: {}", e);
+                            }
+                        }
+                    }
                     None => {
                         info!("Command channel closed, shutting down");
                         return Ok(());
@@ -327,6 +343,15 @@ async fn try_connect(
                             }
                             ServerMessage::UserLeftRoom { room_id, username } => {
                                 emit(NetworkEvent::UserLeftRoom { room_id, username });
+                            }
+                            ServerMessage::MessageEdited { id, new_content, edited_at, room_id } => {
+                                emit(NetworkEvent::MessageEdited { id, new_content, edited_at, room_id });
+                            }
+                            ServerMessage::MessageDeleted { id, room_id } => {
+                                emit(NetworkEvent::MessageDeleted { id, room_id });
+                            }
+                            ServerMessage::DirectMessage { id, sender, content, timestamp: _, server_seq, conversation_id } => {
+                                emit(NetworkEvent::DirectMessageReceived { id, sender, content, server_seq, conversation_id });
                             }
                             _ => {}
                         }

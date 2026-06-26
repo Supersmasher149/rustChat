@@ -59,6 +59,23 @@ No formatter, linter, or CI config present. No workspace — single crate.
 - `chrono` needs `"serde"` feature for serde support.
 - `tokio-tungstenite` version must match `tungstenite` version (both pinned at `0.21`).
 
+## Message editing & deletion
+
+- **Protocol**: `ClientMessage::EditMessage { id, new_content }` and `DeleteMessage { id }`.
+- **Server**: Broadcasts `ServerMessage::MessageEdited { id, new_content, edited_at }` / `MessageDeleted { id }` to all clients.
+- **Client**: `NetworkEvent::MessageEdited` / `MessageDeleted` → `AppMessage` → updates local `Message` (sets `edited`/`deleted` flags).
+- **UI**: Already renders `(edited)` suffix and `[message deleted]` placeholder.
+- Edits/deletions are broadcast-only (not persisted to storage in this pass).
+
+## Private / direct messages
+
+- **Protocol**: `ClientMessage::DirectMessage { recipient, content, client_seq }` and `ServerMessage::DirectMessage { id, sender, content, timestamp, server_seq, conversation_id }`.
+- **Server**: Looks up recipient by username, generates a deterministic `conversation_id` (from sorted user UUID pair via `DmConversations` map), broadcasts the DM to all clients (clients filter by `conversation_id`).
+- **Client**: `ClientCommand::SendDirectMessage { recipient, content }` → `ClientMessage::DirectMessage`. `NetworkEvent::DirectMessageReceived` → local room creation/message routing.
+- **UI**: Sidebar has "DM" button next to each online user. DM conversations appear in a "Direct Messages" section with `@username` prefix. `RoomType::DirectMessage` distinguishes DM rooms from channels.
+- **Flow**: Click "DM" → pre-creates a local room (tracked in `dm_rooms: HashMap<String, Uuid>`) → first message sent triggers server conversation creation → server broadcasts back → local room ID is reconciled with server's `conversation_id`.
+- Privacy is wire-visible (broadcast to all clients) but UI-scoped (only participants see the messages). True private delivery would require per-client channels.
+
 ## What's missing
 
 - No tests exist anywhere (no `tests/` dir, no `#[cfg(test)]` modules).

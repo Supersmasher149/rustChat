@@ -40,6 +40,12 @@ pub enum ClientMessage {
     LeaveRoom { room_id: Uuid },
     #[serde(rename = "list_rooms")]
     ListRooms,
+    #[serde(rename = "edit_message")]
+    EditMessage { id: Uuid, new_content: String },
+    #[serde(rename = "delete_message")]
+    DeleteMessage { id: Uuid },
+    #[serde(rename = "direct_message")]
+    DirectMessage { recipient: String, content: String, client_seq: u64 },
 }
 
 /// Describes a connected user (returned in `Joined`).
@@ -118,4 +124,27 @@ pub enum ServerMessage {
     UserJoinedRoom { room_id: Uuid, username: String },
     #[serde(rename = "user_left_room")]
     UserLeftRoom { room_id: Uuid, username: String },
+    #[serde(rename = "message_edited")]
+    MessageEdited {
+        id: Uuid,
+        new_content: String,
+        edited_at: DateTime<Utc>,
+        #[serde(default)]
+        room_id: Option<Uuid>,
+    },
+    #[serde(rename = "message_deleted")]
+    MessageDeleted {
+        id: Uuid,
+        #[serde(default)]
+        room_id: Option<Uuid>,
+    },
+    #[serde(rename = "direct_message")]
+    DirectMessage {
+        id: Uuid,
+        sender: String,
+        content: String,
+        timestamp: DateTime<Utc>,
+        server_seq: u64,
+        conversation_id: Uuid,
+    },
 }

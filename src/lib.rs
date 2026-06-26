@@ -47,6 +47,9 @@ pub enum AppMessage {
     RoomJoined { room_id: Uuid, participants: Vec<String> },
     UserJoinedRoom { room_id: Uuid, username: String },
     UserLeftRoom { room_id: Uuid, username: String },
+    MessageEdited { id: Uuid, new_content: String, edited_at: chrono::DateTime<chrono::Utc>, room_id: Option<Uuid> },
+    MessageDeleted { id: Uuid, room_id: Option<Uuid> },
+    OpenDirectMessage { recipient: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +71,7 @@ pub struct App {
     seen_server_seqs: HashSet<u64>,
     online_usernames: Vec<String>,
     typing_users: HashMap<String, bool>,
+    dm_rooms: HashMap<String, Uuid>,
     network_cmd_tx: Option<mpsc::Sender<network::client::ClientCommand>>,
     server_url: String,
 }
@@ -141,6 +145,7 @@ impl iced::Application for App {
                 seen_server_seqs: HashSet::new(),
                 online_usernames: Vec::new(),
                 typing_users: HashMap::new(),
+                dm_rooms: HashMap::new(),
                 network_cmd_tx: Some(_cmd_tx),
                 server_url: "ws://127.0.0.1:9001".into(),
             },
@@ -201,6 +206,7 @@ impl iced::Application for App {
                 self.reconnect_attempts = 0;
                 self.online_usernames.clear();
                 self.typing_users.clear();
+                self.dm_rooms.clear();
                 Command::none()
             }
 
@@ -213,6 +219,29 @@ impl iced::Application for App {
             }
             AppMessage::CreateRoom(name) => {
                 self.network_cmd(network::client::ClientCommand::CreateRoom { name });
+                Command::none()
+            }
+
+            AppMessage::OpenDirectMessage { recipient } => {
+                let room_id = self.state.rooms.iter()
+                    .find(|r| r.room_type == RoomType::DirectMessage
+                        && r.participants.iter().any(|p| p.username == recipient))
+                    .map(|r| r.id);
+
+                match room_id {
+                    Some(id) => {
+                        self.state.active_room_id = Some(id);
+                    }
+                    None => {
+                        let other = User::new(recipient.clone(), recipient.clone());
+                        let me = self.current_user.clone().unwrap_or_else(|| User::new("Unknown".into(), "Unknown".into()));
+                        let room = Room::direct_message(me, other);
+                        let local_id = room.id;
+                        self.dm_rooms.insert(recipient, local_id);
+                        self.state.rooms.push(room);
+                        self.state.active_room_id = Some(local_id);
+                    }
+                }
                 Command::none()
             }
 
@@ -240,6 +269,30 @@ impl iced::Application for App {
                 self.client_seq += 1;
                 let seq = self.client_seq;
                 let room_id = self.state.active_room_id;
+
+                // Check if the active room is a direct message
+                if let Some(rid) = room_id {
+                    if let Some(room) = self.state.rooms.iter().find(|r| r.id == rid) {
+                        if room.room_type == RoomType::DirectMessage {
+                            if let Some(other) = room.participants.iter()
+                                .find(|p| self.current_user.as_ref().map(|u| u.id) != Some(p.id))
+                            {
+                                self.network_cmd(network::client::ClientCommand::SendDirectMessage {
+                                    recipient: other.username.clone(),
+                                    content: content.clone(),
+                                });
+                                if let Some(ref user) = self.current_user {
+                                    let msg = Message::text(user.id, user.username.clone(), content, seq);
+                                    if let Some(r) = self.state.rooms.iter_mut().find(|r| r.id == rid) {
+                                        r.messages.push(msg);
+                                    }
+                                }
+                                return Command::none();
+                            }
+                        }
+                    }
+                }
+
                 self.network_cmd(network::client::ClientCommand::SendMessage {
                     content: content.clone(),
                     room_id,
@@ -304,6 +357,9 @@ impl iced::Application for App {
                 }
                 NetworkEvent::MessageReceived { id: _, sender, content, server_seq, room_id } => {
                     if !self.seen_server_seqs.insert(server_seq) {
+                        return Command::none();
+                    }
+                    if self.current_user.as_ref().map(|u| u.username.as_str()) == Some(sender.as_str()) {
                         return Command::none();
                     }
 
@@ -378,6 +434,78 @@ impl iced::Application for App {
                 NetworkEvent::HistoryReplayed { count } => {
                     if count > 0 {
                         self.error = Some(format!("Replayed {} history messages", count));
+                    }
+                    Command::none()
+                }
+                NetworkEvent::MessageEdited { id, new_content, edited_at, room_id: _ } => {
+                    for room in &mut self.state.rooms {
+                        if let Some(msg) = room.messages.iter_mut().find(|m| m.id == id) {
+                            msg.content = new_content;
+                            msg.edited = true;
+                            msg.edited_at = Some(edited_at);
+                            break;
+                        }
+                    }
+                    Command::none()
+                }
+                NetworkEvent::MessageDeleted { id, room_id: _ } => {
+                    for room in &mut self.state.rooms {
+                        if let Some(msg) = room.messages.iter_mut().find(|m| m.id == id) {
+                            msg.deleted = true;
+                            break;
+                        }
+                    }
+                    Command::none()
+                }
+                NetworkEvent::DirectMessageReceived { id: _, sender, content, server_seq, conversation_id } => {
+                    if !self.seen_server_seqs.insert(server_seq) {
+                        return Command::none();
+                    }
+
+                    let is_me = self.current_user.as_ref().map(|u| u.username.as_str()) == Some(sender.as_str());
+
+                    // Reconcile local room ID with server conversation_id
+                    if !self.state.rooms.iter().any(|r| r.id == conversation_id) {
+                        let other_name = if is_me {
+                            self.dm_rooms.iter()
+                                .find(|(_, id)| self.state.rooms.iter().any(|r| r.id == **id))
+                                .map(|(name, _)| name.clone())
+                                .unwrap_or_else(|| {
+                                    let stale: Vec<String> = self.dm_rooms.keys().cloned().collect();
+                                    for name in &stale { self.dm_rooms.remove(name); }
+                                    "Unknown".to_string()
+                                })
+                        } else {
+                            sender.clone()
+                        };
+
+                        if let Some(local_id) = self.dm_rooms.get(&other_name).copied() {
+                            if let Some(room) = self.state.rooms.iter_mut().find(|r| r.id == local_id) {
+                                room.id = conversation_id;
+                                self.dm_rooms.insert(other_name, conversation_id);
+                            }
+                        } else {
+                            let other = User::new(other_name.clone(), other_name);
+                            let me = self.current_user.clone().unwrap_or_else(|| User::new("Unknown".into(), "Unknown".into()));
+                            let mut room = Room::direct_message(me, other);
+                            room.id = conversation_id;
+                            self.state.rooms.push(room);
+                            self.state.active_room_id = Some(conversation_id);
+                        }
+                    }
+
+                    if is_me { return Command::none(); }
+
+                    let sender_id = self.state.find_user_by_username(&sender)
+                        .map(|u| u.id)
+                        .unwrap_or(Uuid::nil());
+                    let mut msg = Message::text(sender_id, sender, content, 0);
+                    msg.server_seq = server_seq;
+                    if let Some(room) = self.state.rooms.iter_mut().find(|r| r.id == conversation_id) {
+                        room.messages.push(msg);
+                        if room.messages.len() > 500 {
+                            room.messages.remove(0);
+                        }
                     }
                     Command::none()
                 }
@@ -465,6 +593,9 @@ impl iced::Application for App {
                 if !self.seen_server_seqs.insert(server_seq) {
                     return Command::none();
                 }
+                if self.current_user.as_ref().map(|u| u.username.as_str()) == Some(sender.as_str()) {
+                    return Command::none();
+                }
                 let target_room = room_id.or(self.state.active_room_id).unwrap_or_default();
                 let sender_id = self.state.find_user_by_username(&sender)
                     .map(|u| u.id)
@@ -542,6 +673,26 @@ impl iced::Application for App {
                 Command::none()
             }
 
+            AppMessage::MessageEdited { id, new_content, edited_at, room_id: _ } => {
+                for room in &mut self.state.rooms {
+                    if let Some(msg) = room.messages.iter_mut().find(|m| m.id == id) {
+                        msg.content = new_content;
+                        msg.edited = true;
+                        msg.edited_at = Some(edited_at);
+                        break;
+                    }
+                }
+                Command::none()
+            }
+            AppMessage::MessageDeleted { id, room_id: _ } => {
+                for room in &mut self.state.rooms {
+                    if let Some(msg) = room.messages.iter_mut().find(|m| m.id == id) {
+                        msg.deleted = true;
+                        break;
+                    }
+                }
+                Command::none()
+            }
             AppMessage::Tick => Command::none(),
         }
     }
