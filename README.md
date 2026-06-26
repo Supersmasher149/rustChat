@@ -12,7 +12,7 @@ A real-time chat application built with Rust, featuring a native GUI client and 
 - **Automatic reconnection** with exponential backoff (0s, 1s, 2s, 4s, 8s, 16s, 30s cap)
 - **Message deduplication** via server-assigned sequence numbers
 - **Connection status indicator** with reconnection attempt display
-- **History replay** — past messages are replayed on reconnection
+- **History replay** — past messages are stored server-side and replayed on connection
 - **Graceful disconnect** — sends `Leave` message before closing
 - **Server heartbeat** — 15-second check; clients inactive for 60s are removed
 
@@ -124,7 +124,7 @@ See [docs/troubleshooting.md](docs/troubleshooting.md).
 A: Yes. The server tracks each connection independently. Duplicate usernames are rejected.
 
 **Q: Where are messages stored?**
-A: Messages are held in memory only. There is no persistence layer.
+A: Messages are stored in the server's memory via the `Storage` trait (`InMemoryStorage` by default). A SQLite backend is planned for durable persistence. Server restart loses all data.
 
 **Q: How do I stop the client gracefully?**
 A: Click the Logout button, which sends a `Leave` message over WebSocket.
