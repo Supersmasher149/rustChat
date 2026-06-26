@@ -20,7 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
@@ -60,6 +60,46 @@ type Clients = Arc<RwLock<HashMap<usize, ClientInfo>>>;
 type Rooms = Arc<RwLock<HashMap<Uuid, ServerRoom>>>;
 type BroadcastTx = broadcast::Sender<String>;
 
+/// Token-bucket rate limiter.
+///
+/// Tracks token count with time-based refill. Use `try_consume` before
+/// allowing an action; returns `false` when the bucket is empty.
+struct TokenBucket {
+    tokens: f64,
+    max_tokens: f64,
+    refill_rate: f64,
+    last_refill: Instant,
+}
+
+impl TokenBucket {
+    fn new(max_tokens: f64, refill_rate: f64) -> Self {
+        Self {
+            tokens: max_tokens,
+            max_tokens,
+            refill_rate,
+            last_refill: Instant::now(),
+        }
+    }
+
+    /// Attempt to consume `count` tokens. Returns `true` if allowed.
+    fn try_consume(&mut self, count: f64) -> bool {
+        self.refill();
+        if self.tokens >= count {
+            self.tokens -= count;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn refill(&mut self) {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * self.refill_rate).min(self.max_tokens);
+        self.last_refill = now;
+    }
+}
+
 /// Starts the chat server on the given address (e.g. `"0.0.0.0:9001"`)
 /// with an in-memory message store.
 pub async fn start_server(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -80,6 +120,8 @@ pub async fn start_server_with_storage(
     let (broadcast_tx, _) = broadcast::channel::<String>(1024);
     let broadcast_tx = Arc::new(broadcast_tx);
     let next_id = Arc::new(AtomicU64::new(1));
+    let conn_limiters: Arc<RwLock<HashMap<std::net::SocketAddr, TokenBucket>>> =
+        Arc::new(RwLock::new(HashMap::new()));
 
     // Heartbeat checker task
     let clients_hb = clients.clone();
@@ -140,6 +182,19 @@ pub async fn start_server_with_storage(
     // Accept loop
     loop {
         let (stream, peer) = listener.accept().await?;
+
+        // Per-IP connection rate limiting
+        {
+            let mut limiters = conn_limiters.write().await;
+            let limiter = limiters
+                .entry(peer)
+                .or_insert_with(|| TokenBucket::new(5.0, 0.2));
+            if !limiter.try_consume(1.0) {
+                warn!("Connection rate limited from {}", peer);
+                continue;
+            }
+        }
+
         info!("New connection from {}", peer);
         let id = next_id.fetch_add(1, Ordering::SeqCst) as usize;
 
@@ -329,6 +384,9 @@ async fn handle_client(
         }
     }
 
+    // Per-client message rate limiter: 30/min burst 10
+    let mut msg_limiter = TokenBucket::new(10.0, 0.5);
+
     // Main message loop
     loop {
         tokio::select! {
@@ -337,6 +395,22 @@ async fn handle_client(
                     Some(Ok(Message::Text(text))) => {
                         let client_msg: ClientMessage = serde_json::from_str(&text)?;
                         if let Some(ref info) = client_info {
+                            // Rate-limited actions
+                            let needs_rate_limit = matches!(
+                                client_msg,
+                                ClientMessage::Message { .. } | ClientMessage::CreateRoom { .. }
+                            );
+                            if needs_rate_limit && !msg_limiter.try_consume(1.0) {
+                                let err = ServerMessage::Error {
+                                    code: "rate_limited".into(),
+                                    message: "Too many requests. Please slow down.".into(),
+                                };
+                                if let Ok(text) = serde_json::to_string(&err) {
+                                    let _ = write.send(Message::Text(text.into())).await;
+                                }
+                                continue;
+                            }
+
                             match client_msg {
                                 ClientMessage::Message { content, client_seq: _, room_id } => {
                                     let room_target = room_id.unwrap_or(Uuid::nil());
