@@ -3,14 +3,10 @@
 //! The `Storage` trait decouples message persistence from the server's connection
 //! handling. `InMemoryStorage` implements the trait in-process (no I/O), suitable
 //! for development and single-instance deployments.
-//!
-//! # Future work
-//!
-//! - Add `store_room` / `get_rooms` when server-side room management is implemented
-//! - Add SQLite backend via `rusqlite`
 
 use async_trait::async_trait;
 use tokio::sync::RwLock;
+use uuid::Uuid;
 
 use super::protocol::HistoryEntry;
 
@@ -28,6 +24,13 @@ pub trait Storage: Send + Sync {
 
     /// Returns the most recent `limit` messages, ordered by recency.
     async fn get_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, Box<dyn std::error::Error + Send>>;
+
+    /// Returns the most recent `limit` messages for a specific room.
+    async fn get_room_history(
+        &self,
+        room_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<HistoryEntry>, Box<dyn std::error::Error + Send>>;
 }
 
 /// In-memory message store backed by a `Vec<HistoryEntry>` behind a `RwLock`.
@@ -68,5 +71,22 @@ impl Storage for InMemoryStorage {
         let len = msgs.len();
         let start = if len > limit { len - limit } else { 0 };
         Ok(msgs[start..].to_vec())
+    }
+
+    async fn get_room_history(
+        &self,
+        room_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<HistoryEntry>, Box<dyn std::error::Error + Send>> {
+        let msgs = self.messages.read().await;
+        let mut room_msgs: Vec<_> = msgs
+            .iter()
+            .filter(|m| m.room_id == Some(room_id) || m.room_id.is_none())
+            .rev()
+            .take(limit)
+            .cloned()
+            .collect();
+        room_msgs.reverse();
+        Ok(room_msgs)
     }
 }

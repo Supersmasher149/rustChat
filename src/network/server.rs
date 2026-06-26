@@ -1,9 +1,10 @@
-//! WebSocket chat server — TCP listener, client registry, heartbeat, broadcast,
-//! and message persistence.
+//! WebSocket chat server — TCP listener, client registry, room management, heartbeat,
+//! broadcast, and message persistence.
 //!
 //! The server accepts WebSocket connections on a given address, manages a client
-//! registry with duplicate-username detection, broadcasts chat messages via a
-//! `tokio::sync::broadcast` channel, and persists messages via the `Storage` trait.
+//! registry with duplicate-username detection, supports server-side rooms with
+//! participant tracking, broadcasts chat messages, and persists messages via the
+//! `Storage` trait.
 //!
 //! ## Heartbeat
 //!
@@ -16,7 +17,7 @@
 //! message. The client replays them as `MessageReceived` events, deduplicating by
 //! `server_seq`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,7 +32,7 @@ use tokio_tungstenite::accept_async;
 use tungstenite::Message;
 use uuid::Uuid;
 
-use super::protocol::{ClientMessage, HistoryEntry, ServerMessage, UserInfo};
+use super::protocol::{ClientMessage, HistoryEntry, RoomInfo, ServerMessage, UserInfo};
 use super::storage::{InMemoryStorage, Storage};
 
 /// Global monotonically increasing server sequence number for message ordering.
@@ -42,26 +43,31 @@ static SERVER_SEQ: AtomicU64 = AtomicU64::new(1);
 struct ClientInfo {
     user_id: Uuid,
     username: String,
-    /// Timestamp of the last `Pong` received from this client.
     last_pong: chrono::DateTime<chrono::Utc>,
 }
 
+/// A room managed by the server with participant tracking.
+#[derive(Debug, Clone)]
+struct ServerRoom {
+    id: Uuid,
+    name: String,
+    #[allow(dead_code)]
+    created_by: Uuid,
+    participants: HashSet<usize>,
+}
+
 type Clients = Arc<RwLock<HashMap<usize, ClientInfo>>>;
+type Rooms = Arc<RwLock<HashMap<Uuid, ServerRoom>>>;
 type BroadcastTx = broadcast::Sender<String>;
 
 /// Starts the chat server on the given address (e.g. `"0.0.0.0:9001"`)
 /// with an in-memory message store.
-///
-/// This is a convenience wrapper around [`start_server_with_storage`].
 pub async fn start_server(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
     let storage = Arc::new(InMemoryStorage::new()) as Arc<dyn Storage>;
     start_server_with_storage(addr, storage).await
 }
 
 /// Like [`start_server`] but accepts a custom [`Storage`] backend.
-///
-/// This function never returns under normal operation — it runs indefinitely
-/// accepting new connections.
 pub async fn start_server_with_storage(
     addr: &str,
     storage: Arc<dyn Storage>,
@@ -70,13 +76,15 @@ pub async fn start_server_with_storage(
     info!("Chat server listening on {}", addr);
 
     let clients: Clients = Arc::new(RwLock::new(HashMap::new()));
+    let rooms: Rooms = Arc::new(RwLock::new(HashMap::new()));
     let (broadcast_tx, _) = broadcast::channel::<String>(1024);
     let broadcast_tx = Arc::new(broadcast_tx);
     let next_id = Arc::new(AtomicU64::new(1));
 
-    // Heartbeat checker task — removes stale clients every 15s
+    // Heartbeat checker task
     let clients_hb = clients.clone();
     let bt_hb = broadcast_tx.clone();
+    let rooms_hb = rooms.clone();
     tokio::spawn(async move {
         loop {
             sleep(Duration::from_secs(15)).await;
@@ -95,11 +103,15 @@ pub async fn start_server_with_storage(
                 info!("Removing stale client {}", id);
                 let username = {
                     let mut map = clients_hb.write().await;
+                    let mut rooms_map = rooms_hb.write().await;
+                    for room in rooms_map.values_mut() {
+                        room.participants.remove(&id);
+                    }
                     map.remove(&id).map(|c| c.username)
                 };
                 if let Some(ref name) = username {
                     let sys = format!("System: {} disconnected (stale)", name);
-                    broadcast(&bt_hb, &clients_hb, &sys).await;
+                    broadcast(&bt_hb, &sys).await;
                     let leave = ServerMessage::UserLeft {
                         username: name.clone(),
                     };
@@ -111,6 +123,20 @@ pub async fn start_server_with_storage(
         }
     });
 
+    // Create the default "general" room
+    {
+        let mut rooms_map = rooms.write().await;
+        rooms_map.insert(
+            Uuid::nil(),
+            ServerRoom {
+                id: Uuid::nil(),
+                name: "General".into(),
+                created_by: Uuid::nil(),
+                participants: HashSet::new(),
+            },
+        );
+    }
+
     // Accept loop
     loop {
         let (stream, peer) = listener.accept().await?;
@@ -118,8 +144,10 @@ pub async fn start_server_with_storage(
         let id = next_id.fetch_add(1, Ordering::SeqCst) as usize;
 
         let clients_clone = clients.clone();
+        let rooms_clone = rooms.clone();
         let broadcast_clone = broadcast_tx.clone();
         let clients_cleanup = clients.clone();
+        let rooms_cleanup = rooms.clone();
         let bt_cleanup = broadcast_tx.clone();
         let storage_clone = storage.clone();
 
@@ -128,6 +156,7 @@ pub async fn start_server_with_storage(
                 id,
                 stream,
                 clients_clone.clone(),
+                rooms_clone.clone(),
                 broadcast_clone.clone(),
                 storage_clone,
             )
@@ -143,8 +172,13 @@ pub async fn start_server_with_storage(
                 let mut map = clients_cleanup.write().await;
                 map.remove(&id);
                 drop(map);
+                let mut rooms_map = rooms_cleanup.write().await;
+                for room in rooms_map.values_mut() {
+                    room.participants.remove(&id);
+                }
+                drop(rooms_map);
                 let sys = format!("System: {} left the chat", username);
-                broadcast(&bt_cleanup, &clients_cleanup, &sys).await;
+                broadcast(&bt_cleanup, &sys).await;
                 let leave = ServerMessage::UserLeft {
                     username: username.clone(),
                 };
@@ -157,12 +191,11 @@ pub async fn start_server_with_storage(
 }
 
 /// Handles a single client connection through its lifecycle: join → history → message loop → cleanup.
-///
-/// Returns the username if the client successfully joined, `None` otherwise.
 async fn handle_client(
     id: usize,
     stream: TcpStream,
     clients: Clients,
+    rooms: Rooms,
     broadcast_tx: Arc<BroadcastTx>,
     storage: Arc<dyn Storage>,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
@@ -175,6 +208,7 @@ async fn handle_client(
 
     // Wait for join message
     let mut joined = false;
+    let auto_join_room = Uuid::nil();
     while !joined {
         tokio::select! {
             msg = read.next() => {
@@ -183,7 +217,6 @@ async fn handle_client(
                         let client_msg: ClientMessage = serde_json::from_str(&text)?;
                         match client_msg {
                             ClientMessage::Join { username } => {
-                                // Reject duplicate usernames
                                 {
                                     let map = clients.read().await;
                                     if map.values().any(|c| c.username == username) {
@@ -210,6 +243,14 @@ async fn handle_client(
                                 }
                                 client_info = Some(info.clone());
 
+                                // Auto-join the general room
+                                {
+                                    let mut rooms_map = rooms.write().await;
+                                    if let Some(room) = rooms_map.get_mut(&Uuid::nil()) {
+                                        room.participants.insert(id);
+                                    }
+                                }
+
                                 let user_list = {
                                     let map = clients.read().await;
                                     map.values()
@@ -228,7 +269,7 @@ async fn handle_client(
                                 write.send(Message::Text(text.into())).await?;
 
                                 let sys = format!("System: {} joined the chat", username);
-                                broadcast(&broadcast_tx, &clients, &sys).await;
+                                broadcast(&broadcast_tx, &sys).await;
 
                                 let join_broadcast = ServerMessage::UserJoined {
                                     username: username.clone(),
@@ -257,14 +298,29 @@ async fn handle_client(
                     _ => {}
                 }
             }
-            _ = rx.recv() => {
-                // Ignore broadcasts during join phase
-            }
+            _ = rx.recv() => {}
         }
     }
 
-    // Send history to the newly joined client
-    if let Ok(history) = storage.get_history(100).await {
+    // Send room list
+    {
+        let rooms_map = rooms.read().await;
+        let room_list: Vec<RoomInfo> = rooms_map
+            .values()
+            .map(|r| RoomInfo {
+                room_id: r.id,
+                name: r.name.clone(),
+                participant_count: r.participants.len(),
+            })
+            .collect();
+        let room_list_msg = ServerMessage::RoomList { rooms: room_list };
+        if let Ok(text) = serde_json::to_string(&room_list_msg) {
+            let _ = write.send(Message::Text(text.into())).await;
+        }
+    }
+
+    // Send room-scoped history
+    if let Ok(history) = storage.get_room_history(auto_join_room, 100).await {
         if !history.is_empty() {
             let hist_msg = ServerMessage::History { messages: history };
             if let Ok(text) = serde_json::to_string(&hist_msg) {
@@ -273,7 +329,7 @@ async fn handle_client(
         }
     }
 
-    // Main message loop: read from client AND broadcast channel
+    // Main message loop
     loop {
         tokio::select! {
             msg = read.next() => {
@@ -282,7 +338,8 @@ async fn handle_client(
                         let client_msg: ClientMessage = serde_json::from_str(&text)?;
                         if let Some(ref info) = client_info {
                             match client_msg {
-                                ClientMessage::Message { content, client_seq: _ } => {
+                                ClientMessage::Message { content, client_seq: _, room_id } => {
+                                    let room_target = room_id.unwrap_or(Uuid::nil());
                                     let server_seq = SERVER_SEQ.fetch_add(1, Ordering::SeqCst);
                                     let msg_id = Uuid::new_v4();
 
@@ -292,6 +349,7 @@ async fn handle_client(
                                         content: content.clone(),
                                         timestamp: Utc::now(),
                                         server_seq,
+                                        room_id: Some(room_target),
                                     };
                                     if let Ok(text) = serde_json::to_string(&chat_msg) {
                                         let _ = broadcast_tx.send(text);
@@ -304,9 +362,110 @@ async fn handle_client(
                                         timestamp: Utc::now(),
                                         server_seq,
                                         message_type: "text".into(),
+                                        room_id: Some(room_target),
                                     };
                                     if let Err(e) = storage.store_message(hist_entry).await {
                                         warn!("Failed to store message: {}", e);
+                                    }
+                                }
+                                ClientMessage::CreateRoom { name } => {
+                                    let room_id = Uuid::new_v4();
+                                    let room = ServerRoom {
+                                        id: room_id,
+                                        name: name.clone(),
+                                        created_by: info.user_id,
+                                        participants: {
+                                            let mut p = HashSet::new();
+                                            p.insert(id);
+                                            p
+                                        },
+                                    };
+                                    {
+                                        let mut rooms_map = rooms.write().await;
+                                        rooms_map.insert(room_id, room);
+                                    }
+                                    let created = ServerMessage::RoomCreated {
+                                        room_id,
+                                        name: name.clone(),
+                                        created_by: info.username.clone(),
+                                    };
+                                    if let Ok(text) = serde_json::to_string(&created) {
+                                        let _ = broadcast_tx.send(text);
+                                    }
+                                    let joined_msg = ServerMessage::RoomJoined {
+                                        room_id,
+                                        participants: vec![UserInfo {
+                                            username: info.username.clone(),
+                                            user_id: info.user_id,
+                                        }],
+                                    };
+                                    if let Ok(text) = serde_json::to_string(&joined_msg) {
+                                        let _ = write.send(Message::Text(text.into())).await;
+                                    }
+                                }
+                                ClientMessage::JoinRoom { room_id } => {
+                                    let mut rooms_map = rooms.write().await;
+                                    if let Some(room) = rooms_map.get_mut(&room_id) {
+                                        room.participants.insert(id);
+                                        let participants = {
+                                            let map = clients.read().await;
+                                            room.participants.iter()
+                                                .filter_map(|pid| map.get(pid).map(|c| UserInfo {
+                                                    username: c.username.clone(),
+                                                    user_id: c.user_id,
+                                                }))
+                                                .collect::<Vec<_>>()
+                                        };
+                                        let joined = ServerMessage::RoomJoined {
+                                            room_id,
+                                            participants,
+                                        };
+                                        if let Ok(text) = serde_json::to_string(&joined) {
+                                            let _ = write.send(Message::Text(text.into())).await;
+                                        }
+                                        let join_notice = ServerMessage::UserJoinedRoom {
+                                            room_id,
+                                            username: info.username.clone(),
+                                        };
+                                        if let Ok(text) = serde_json::to_string(&join_notice) {
+                                            let _ = broadcast_tx.send(text);
+                                        }
+                                    } else {
+                                        let err = ServerMessage::Error {
+                                            code: "room_not_found".into(),
+                                            message: format!("Room {} not found", room_id),
+                                        };
+                                        if let Ok(text) = serde_json::to_string(&err) {
+                                            let _ = write.send(Message::Text(text.into())).await;
+                                        }
+                                    }
+                                }
+                                ClientMessage::LeaveRoom { room_id } => {
+                                    let mut rooms_map = rooms.write().await;
+                                    if let Some(room) = rooms_map.get_mut(&room_id) {
+                                        room.participants.remove(&id);
+                                    }
+                                    let leave_notice = ServerMessage::UserLeftRoom {
+                                        room_id,
+                                        username: info.username.clone(),
+                                    };
+                                    if let Ok(text) = serde_json::to_string(&leave_notice) {
+                                        let _ = broadcast_tx.send(text);
+                                    }
+                                }
+                                ClientMessage::ListRooms => {
+                                    let rooms_map = rooms.read().await;
+                                    let room_list: Vec<RoomInfo> = rooms_map
+                                        .values()
+                                        .map(|r| RoomInfo {
+                                            room_id: r.id,
+                                            name: r.name.clone(),
+                                            participant_count: r.participants.len(),
+                                        })
+                                        .collect();
+                                    let list_msg = ServerMessage::RoomList { rooms: room_list };
+                                    if let Ok(text) = serde_json::to_string(&list_msg) {
+                                        let _ = write.send(Message::Text(text.into())).await;
                                     }
                                 }
                                 ClientMessage::Pong => {
@@ -325,7 +484,15 @@ async fn handle_client(
                                 ClientMessage::Leave => {
                                     return Ok(client_info.map(|c| c.username));
                                 }
-                                _ => {}
+                                ClientMessage::Join { .. } => {
+                                    let err = ServerMessage::Error {
+                                        code: "already_joined".into(),
+                                        message: "Already joined".into(),
+                                    };
+                                    if let Ok(text) = serde_json::to_string(&err) {
+                                        let _ = write.send(Message::Text(text.into())).await;
+                                    }
+                                }
                             }
                         }
                     }
@@ -361,17 +528,14 @@ async fn handle_client(
 }
 
 /// Sends a system message to all connected clients via the broadcast channel.
-async fn broadcast(
-    broadcast_tx: &Arc<BroadcastTx>,
-    _clients: &Clients,
-    message: &str,
-) {
+async fn broadcast(broadcast_tx: &Arc<BroadcastTx>, message: &str) {
     let msg = ServerMessage::ChatMessage {
         id: Uuid::new_v4(),
         sender: "System".into(),
         content: message.to_string(),
         timestamp: Utc::now(),
         server_seq: SERVER_SEQ.fetch_add(1, Ordering::SeqCst),
+        room_id: Some(Uuid::nil()),
     };
     if let Ok(text) = serde_json::to_string(&msg) {
         let _ = broadcast_tx.send(text);
