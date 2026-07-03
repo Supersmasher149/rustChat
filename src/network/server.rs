@@ -26,7 +26,7 @@ use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 use log::{info, warn};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, mpsc, RwLock};
 use tokio::time::sleep;
 use tokio_tungstenite::accept_async;
 use tungstenite::Message;
@@ -60,6 +60,7 @@ type Clients = Arc<RwLock<HashMap<usize, ClientInfo>>>;
 type Rooms = Arc<RwLock<HashMap<Uuid, ServerRoom>>>;
 type BroadcastTx = broadcast::Sender<String>;
 type DmConversations = Arc<RwLock<HashMap<(Uuid, Uuid), Uuid>>>;
+type ClientSenders = Arc<RwLock<HashMap<usize, mpsc::UnboundedSender<String>>>>;
 
 /// Token-bucket rate limiter.
 ///
@@ -122,6 +123,7 @@ pub async fn start_server_with_storage(
     let broadcast_tx = Arc::new(broadcast_tx);
     let next_id = Arc::new(AtomicU64::new(1));
     let dm_conversations: DmConversations = Arc::new(RwLock::new(HashMap::new()));
+    let client_senders: ClientSenders = Arc::new(RwLock::new(HashMap::new()));
     let conn_limiters: Arc<RwLock<HashMap<std::net::SocketAddr, TokenBucket>>> =
         Arc::new(RwLock::new(HashMap::new()));
 
@@ -208,6 +210,8 @@ pub async fn start_server_with_storage(
         let bt_cleanup = broadcast_tx.clone();
         let storage_clone = storage.clone();
         let dm_conversations_clone = dm_conversations.clone();
+        let client_senders_clone = client_senders.clone();
+        let client_senders_cleanup = client_senders.clone();
 
         tokio::spawn(async move {
             let username = match handle_client(
@@ -218,6 +222,7 @@ pub async fn start_server_with_storage(
                 broadcast_clone.clone(),
                 storage_clone,
                 dm_conversations_clone.clone(),
+                client_senders_clone.clone(),
             )
             .await
             {
@@ -227,6 +232,10 @@ pub async fn start_server_with_storage(
                     None
                 }
             };
+            {
+                let mut senders = client_senders_cleanup.write().await;
+                senders.remove(&id);
+            }
             if let Some(username) = username {
                 let mut map = clients_cleanup.write().await;
                 map.remove(&id);
@@ -258,6 +267,7 @@ async fn handle_client(
     broadcast_tx: Arc<BroadcastTx>,
     storage: Arc<dyn Storage>,
     dm_conversations: DmConversations,
+    client_senders: ClientSenders,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let ws_stream = accept_async(stream).await?;
     let (mut write, mut read) = ws_stream.split();
@@ -360,6 +370,13 @@ async fn handle_client(
             }
             _ = rx.recv() => {}
         }
+    }
+
+    // Register private channel for direct message delivery
+    let (dm_tx, mut dm_rx) = mpsc::unbounded_channel::<String>();
+    {
+        let mut senders = client_senders.write().await;
+        senders.insert(id, dm_tx);
     }
 
     // Send room list
@@ -613,7 +630,23 @@ async fn handle_client(
                                                 conversation_id,
                                             };
                                             if let Ok(text) = serde_json::to_string(&dm_msg) {
-                                                let _ = broadcast_tx.send(text);
+                                                // Deliver privately to sender (for conversation_id reconciliation)
+                                                // and recipient (private delivery), not broadcast to all.
+                                                let senders = client_senders.read().await;
+                                                if let Some(tx) = senders.get(&id) {
+                                                    let _ = tx.send(text.clone());
+                                                }
+                                                let recipient_cid = {
+                                                    let map = clients.read().await;
+                                                    map.iter()
+                                                        .find(|(_, info)| info.username == recipient)
+                                                        .map(|(cid, _)| *cid)
+                                                };
+                                                if let Some(cid) = recipient_cid {
+                                                    if let Some(tx) = senders.get(&cid) {
+                                                        let _ = tx.send(text);
+                                                    }
+                                                }
                                             }
                                         }
                                         None => {
@@ -667,6 +700,11 @@ async fn handle_client(
                         let _ = write.send(Message::Text(text.into())).await;
                     }
                     Err(_) => {}
+                }
+            }
+            dm_msg = dm_rx.recv() => {
+                if let Some(text) = dm_msg {
+                    let _ = write.send(Message::Text(text.into())).await;
                 }
             }
         }
